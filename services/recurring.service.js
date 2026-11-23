@@ -116,17 +116,28 @@ export const postRecurring = async (userId, data) => {
 | Get Recurring Transactions
 |--------------------------------------------------------------------------
 */
+// Which rows each `status` filter returns. ENDED covers cancelled schedules
+// (isActive: false) as well as ones the cron closed after their endDate.
+const STATUS_FILTERS = {
+  ACTIVE: { isActive: true, status: "ACTIVE" },
+  PAUSED: { isActive: true, status: "PAUSED" },
+  ENDED: { isActive: false },
+  ALL: {},
+};
+
 export const getRecurring = async (userId, query) => {
   const { search, pageIndex, pageSize, Categories, startDate, endDate, type } =
     query;
+  // NOTE: defaults to ACTIVE so existing callers (widgets) keep their behaviour.
+  const status = String(query.status ?? "ACTIVE").toUpperCase();
 
-  const page = Number(pageIndex) >= 0 ? Number(pageIndex) + 1 : 1;
-  const size = Number(pageSize) > 0 ? Number(pageSize) : 10;
-  const skip = (page - 1) * size;
+  if (!(status in STATUS_FILTERS)) {
+    throw new AppError("Invalid recurring status", 400);
+  }
 
   const filters = {
     userId: Number(userId),
-    isActive: true,
+    ...STATUS_FILTERS[status],
     ...(type ? { type } : {}),
     ...(startDate && endDate
       ? {
@@ -140,7 +151,7 @@ export const getRecurring = async (userId, query) => {
 
   if (search) {
     filters.description = {
-      startsWith: search,
+      contains: search,
       mode: "insensitive",
     };
   }
@@ -151,42 +162,47 @@ export const getRecurring = async (userId, query) => {
     };
   }
 
-  const totalCount = await prisma.recurringTransaction.count({
-    where: filters,
-  });
+  // NOTE: pagination is opt-in. Lists of schedules are short, and a silent
+  // 10-row cap made the widgets under-count.
+  const paginate = Number(pageSize) > 0;
+  const size = paginate ? Number(pageSize) : undefined;
+  const page = Number(pageIndex) >= 0 ? Number(pageIndex) : 0;
 
-  const recurring = await prisma.recurringTransaction.findMany({
-    where: filters,
-    orderBy: { startDate: "desc" },
-    skip,
-    take: size,
-    select: {
-      id: true,
-      user: true,
-      type: true,
-      category: true,
-      fromAsset: true,
-      toAsset: true,
-      description: true,
-      amount: true,
-      startDate: true,
-      nextDueDate: true,
-      interval: true,
-      unit: true,
-      daysOfMonth: true,
-      isActive: true,
-      endDate: true,
-      behaviour: true,
-      generatedExpenses: true,
-      generatedIncomes: true,
-      generatedTransfers: true,
-    },
-  });
+  const [totalCount, recurring] = await Promise.all([
+    prisma.recurringTransaction.count({ where: filters }),
+    prisma.recurringTransaction.findMany({
+      where: filters,
+      orderBy: [{ nextDueDate: "asc" }, { id: "asc" }],
+      ...(paginate && { skip: page * size, take: size }),
+      // NOTE: no `user` (it leaked the user record) and no generated* lists
+      // (every past transaction per row); the history endpoint covers those.
+      select: {
+        id: true,
+        type: true,
+        category: true,
+        fromAsset: true,
+        toAsset: true,
+        description: true,
+        amount: true,
+        startDate: true,
+        nextDueDate: true,
+        interval: true,
+        unit: true,
+        daysOfMonth: true,
+        status: true,
+        isActive: true,
+        endDate: true,
+        endedAt: true,
+        lastTriggeredAt: true,
+        behaviour: true,
+      },
+    }),
+  ]);
 
   return {
     data: recurring,
     totalCount,
-    totalPages: Math.ceil(totalCount / size),
+    totalPages: paginate ? Math.ceil(totalCount / size) : 1,
   };
 };
 
@@ -302,12 +318,67 @@ export const cancelRecurring = async (userId, id) => {
     },
     data: {
       isActive: false,
+      status: "ENDED",
       endedAt: new Date(),
     },
   });
 
   return { success: true };
 
+};
+
+/*
+|--------------------------------------------------------------------------
+| Pause / Resume Recurring
+|--------------------------------------------------------------------------
+*/
+const findOpenRecurring = async (userId, id) => {
+  const existing = await prisma.recurringTransaction.findFirst({
+    where: { id: Number(id), userId: Number(userId), isActive: true },
+  });
+  if (!existing) throw new AppError("Recurring transaction not found", 404);
+  return existing;
+};
+
+// The cron and the schedule list only pick up ACTIVE rows, so a paused
+// schedule creates nothing and sends no reminders.
+export const pauseRecurring = async (userId, id) => {
+  const existing = await findOpenRecurring(userId, id);
+  if (existing.status === "PAUSED") return existing;
+
+  return prisma.recurringTransaction.update({
+    where: { id: existing.id },
+    data: { status: "PAUSED" },
+  });
+};
+
+// NOTE: cycles that fell due while paused are skipped, not caught up:
+// otherwise AUTO_LOG would create every missed transaction on resume.
+export const resumeRecurring = async (userId, id) => {
+  const existing = await findOpenRecurring(userId, id);
+  if (existing.status !== "PAUSED") return existing;
+
+  const timezone = await getUserTimezone(userId);
+  const today = moment().tz(timezone).startOf("day");
+  const currentDue = moment(existing.nextDueDate).tz(timezone).startOf("day");
+
+  const nextDue = currentDue.isBefore(today)
+    ? await firstUnhandledOccurrence(existing.id, existing, today, timezone)
+    : currentDue;
+
+  const ended =
+    existing.endDate &&
+    nextDue.isAfter(moment(existing.endDate).tz(timezone).endOf("day"));
+
+  return prisma.recurringTransaction.update({
+    where: { id: existing.id },
+    data: {
+      nextDueDate: nextDue.toDate(),
+      ...(ended
+        ? { status: "ENDED", isActive: false, endedAt: new Date() }
+        : { status: "ACTIVE" }),
+    },
+  });
 };
 
 // `tx` lets callers advance the schedule inside their own $transaction.

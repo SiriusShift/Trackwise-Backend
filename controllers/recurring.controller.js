@@ -41,7 +41,10 @@ export const getRecurring = async (req, res) => {
     });
   } catch (err) {
     console.error("getRecurring error:", err);
-    return res.status(500).json({ error: "Internal server error" });
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.statusCode ? err.message : "Internal server error",
+    });
   }
 };
 
@@ -93,6 +96,29 @@ export const cancelRecurring = async (req, res) => {
       message: err.statusCode ? err.message : "Internal server error",
     });
   }
+};
+
+/*
+|--------------------------------------------------------------------------
+| Pause / Resume Recurring
+|--------------------------------------------------------------------------
+*/
+export const pauseRecurring = async (req, res) => {
+  const data = await recurringService.pauseRecurring(req.user.id, req.params.id);
+  return res.status(200).json({
+    message: "Recurring transaction paused",
+    success: true,
+    data,
+  });
+};
+
+export const resumeRecurring = async (req, res) => {
+  const data = await recurringService.resumeRecurring(req.user.id, req.params.id);
+  return res.status(200).json({
+    message: "Recurring transaction resumed",
+    success: true,
+    data,
+  });
 };
 
 /*

@@ -14,7 +14,14 @@ import IncomeRouter from "./incomes.routes.js";
 import SchedulesRouter from "./schedules.routes.js";
 import TransferRouter from "./transfers.routes.js";
 
-import { cancelRecurring, editRecurring, getRecurring, postRecurring } from "../controllers/recurring.controller.js";
+import {
+  cancelRecurring,
+  editRecurring,
+  getRecurring,
+  pauseRecurring,
+  postRecurring,
+  resumeRecurring,
+} from "../controllers/recurring.controller.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { validate } from "../middleware/validate.js";
 import { idParams } from "../schema/common.js";
@@ -86,6 +93,14 @@ router
   .route("/recurring/:id")
   .patch(requireAuth, validate({ params: idParams }), catchAsync(cancelRecurring))
   .put(requireAuth, validate({ params: idParams, body: createRecurringSchema }), catchAsync(editRecurring));
+
+router
+  .route("/recurring/:id/pause")
+  .patch(requireAuth, validate({ params: idParams }), catchAsync(pauseRecurring));
+
+router
+  .route("/recurring/:id/resume")
+  .patch(requireAuth, validate({ params: idParams }), catchAsync(resumeRecurring));
 
 /*
 |--------------------------------------------------------------------------
