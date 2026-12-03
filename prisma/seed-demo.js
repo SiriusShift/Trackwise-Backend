@@ -4,8 +4,11 @@
 |--------------------------------------------------------------------------
 | Creates (or resets) a dedicated demo user and fills it with ~6 months of
 | realistic data: categories, accounts (cash, bank, e-wallet, credit card,
-| loan, investment), expenses, incomes, transfers, recurring transactions
+| investment), expenses, incomes, transfers, recurring transactions
 | (+ logs), budgets (category limits), savings goals and notifications.
+| Loans: 4 bank loans (new / imported / nearly paid off / paid + archived) and 6 IOUs
+| (installments, ad-hoc repayments, money lent, lent in installments, fully paid,
+| forgiven + archived).
 |
 | Usage (from Trackwise-Backend):
 |   npm run seed:demo -- --yes
@@ -20,6 +23,7 @@
 |  - Re-running wipes and regenerates the demo user's data (idempotent).
 |  - Dates are relative to "today", so re-run before taking new screenshots.
 */
+import { randomUUID } from "node:crypto";
 import "dotenv/config";
 import bcrypt from "bcrypt";
 import { PrismaClient } from "@prisma/client";
@@ -65,6 +69,14 @@ const dayOf = (monthsAgo, day) => {
   return new Date(Date.UTC(y, m, Math.min(day, last), 4));
 };
 const daysInMonth = (monthsAgo) => dayOf(monthsAgo, 31).getUTCDate();
+const daysAgo = (n) => new Date(TODAY.getTime() - n * 86400_000);
+// Same day-of-month n months later (clamped to month end), still at 04:00 UTC.
+const addMonths = (date, n) => {
+  const y = date.getUTCFullYear();
+  const m = date.getUTCMonth() + n;
+  const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m, Math.min(date.getUTCDate(), last), 4));
+};
 const isPast = (date) => date <= TODAY;
 const fmt = (n) => n.toLocaleString("en-PH", { minimumFractionDigits: 2 });
 
@@ -131,12 +143,10 @@ const SPENDING = [
 const ACCOUNTS = [
   { name: "Cash Wallet", category: "CASH", subtype: null, balance: 25000, color: "#16A34A", institution: null },
   { name: "BDO Savings", category: "BANK", subtype: "SAVINGS", balance: 85000, color: "#2563EB", institution: "BDO" },
-  { name: "BPI Checking", category: "BANK", subtype: "CHECKING", balance: 65000, color: "#DC2626", institution: "BPI" },
+  { name: "BPI Checking", category: "BANK", subtype: "CHECKING", balance: 100000, color: "#DC2626", institution: "BPI" },
   { name: "GCash", category: "BANK", subtype: "E_WALLET", balance: 20000, color: "#0EA5E9", institution: "GCash" },
   { name: "Metrobank Credit Card", category: "CREDIT", subtype: "CREDIT_CARD", balance: 0, color: "#7C3AED", institution: "Metrobank",
     creditDetail: { creditLimit: 80000, statementDate: 25, dueDate: 15 } },
-  { name: "Personal Loan", category: "LOAN", subtype: "PERSONAL", balance: 0, color: "#B45309", institution: "Security Bank",
-    includeInNetWorth: true },
   { name: "COL Financial", category: "INVESTMENT", subtype: "STOCK", balance: 0, color: "#0D9488", institution: "COL Financial" },
 ];
 
@@ -203,14 +213,16 @@ const resetUser = async () => {
   await prisma.$transaction([
     prisma.notification.deleteMany({ where: { userId } }),
     prisma.recurringLog.deleteMany({ where: recurring }),
-    prisma.loanInstallment.deleteMany({ where: { loan: { asset: { userId } } } }),
+    prisma.loanInstallment.deleteMany({ where: { OR: [{ loan: { userId } }, { personalLoan: { userId } }] } }),
     prisma.transfer.deleteMany({ where: { userId } }),
     prisma.expense.deleteMany({ where: { userId } }),
     prisma.income.deleteMany({ where: { userId } }),
     prisma.recurringTransaction.deleteMany({ where: { userId } }),
     prisma.categoryTracker.deleteMany({ where: { userId } }),
     prisma.savingsGoal.deleteMany({ where: { userId } }),
-    prisma.asset.deleteMany({ where: { userId } }), // cascades credit/loan/investment details
+    prisma.loan.deleteMany({ where: { userId } }), // cascades IOU payments + installments; must precede assets
+    prisma.loanDetail.deleteMany({ where: { userId } }), // cascades bank-loan payments + installments; must precede assets
+    prisma.asset.deleteMany({ where: { userId } }), // cascades credit/investment details
     prisma.categories.deleteMany({ where: { userId } }),
     prisma.user.update({
       where: { id: userId },
@@ -435,46 +447,168 @@ const main = async () => {
   addExpense(dayOf(2, 21), "Mechanical keyboard", 5290, "Shopping", "Metrobank Credit Card");
   addExpense(dayOf(0, 6), "Weekend staycation", 5600, "Travel", "Metrobank Credit Card");
 
-  // ---- Loan: 120k add-on, 12 months, 1%/month ------------------------------
-  const loan = assets["Personal Loan"];
-  const loanStart = dayOf(4, 5); // first installment due one month later
-  const principal = 120000;
-  const monthlyInterest = principal * 0.01;
-  const perPrincipal = principal / 12;
-  const loanDetail = await prisma.loanDetail.create({
-    data: {
-      assetId: loan.id, originalPrincipal: principal, interestRate: 1, interestPeriod: "MONTHLY",
-      interestMethod: "ADD_ON", termMonths: 12, minimumPayment: perPrincipal + monthlyInterest,
-      startDate: loanStart, nextDueDate: null,
-    },
-  });
-  let paidPrincipal = 0;
-  let nextLoanDue = null;
-  for (let n = 1; n <= 12; n++) {
-    const due = dayOf(4 - n, 5);
-    const amountDue = perPrincipal + monthlyInterest;
-    let expenseId = null;
-    let status = "PENDING";
-    let paidAt = null;
-    let amountPaid = 0;
-    if (isPast(due)) {
-      const exp = await prisma.expense.create({
-        data: { date: due, description: `Personal loan - installment ${n}/12`, amount: amountDue, status: "Completed", userId,
-          categoryId: cat("Expense", "Loan Payment"), assetId: A("BPI Checking") },
-      });
-      expenses.push(exp);
-      expenseId = exp.id; status = "PAID"; paidAt = due; amountPaid = amountDue;
-      paidPrincipal += perPrincipal;
-    } else if (!nextLoanDue) {
-      nextLoanDue = due;
-    }
-    await prisma.loanInstallment.create({
-      data: { loanId: loanDetail.id, installmentNo: n, dueDate: due, principal: perPrincipal, interest: monthlyInterest,
-        amountDue, amountPaid, status, expenseId, paidAt },
+  // ---- Bank loans: ₱120k add-on, 12 months, 1%/month -----------------------
+  // Installments paid before the loan was added to Trackwise are NOT generated:
+  // only the remaining schedule is, keeping the real installment numbers (an
+  // imported loan with 4 paid starts at #5). From that the app derives:
+  //   paid before tracking = first installmentNo - 1
+  //   remaining principal  = principal of installments with no payment
+  // Installments paid in the app get a payment expense from BPI Checking
+  // (Expense.loanInstallmentId). Bank loans are standalone LoanDetail rows (no
+  // Asset). Principal lives in LoanPayment: one ADVANCE for the principal still
+  // owed when tracking started (no account for imported loans, since the cash
+  // arrived before Trackwise), then one REPAYMENT per installment paid in the
+  // app. Only the interest part is an Expense.
+  const loanPayments = []; // IOU + bank-loan principal rows, for the summary
+  const BANK_LOANS = [
+    // 1. New: full schedule, nothing paid, first installment due in ~a month.
+    { name: "BPI Personal Loan", institution: "BPI", color: "#B45309", principal: 120000,
+      paidBeforeTracking: 0, paidInApp: 0, firstDue: addMonths(daysAgo(2), 1) },
+    // 2. Existing (imported): 4 paid before tracking -> installments 5-12, ₱80,000 remaining.
+    //    Installment 4 was due 3 days ago, so #5 is next month.
+    { name: "Security Bank Loan", institution: "Security Bank", color: "#9A3412", principal: 120000,
+      paidBeforeTracking: 4, paidInApp: 0, firstDue: addMonths(daysAgo(3), -3) },
+    // 3. Nearly paid off: 6 paid before tracking + 5 paid in the app = 11 paid,
+    //    ₱10,000 remaining, final installment due in ~3 weeks.
+    { name: "Metrobank Salary Loan", institution: "Metrobank", color: "#78350F", principal: 120000,
+      paidBeforeTracking: 6, paidInApp: 5, firstDue: addMonths(daysAgo(10), -10) },
+    // 4. Fully paid and archived: 6 paid before tracking + 6 paid in the app,
+    //    last installment was due ~40 days ago.
+    { name: "UnionBank Quick Loan", institution: "UnionBank", color: "#7C2D12", principal: 120000,
+      paidBeforeTracking: 6, paidInApp: 6, firstDue: addMonths(daysAgo(40), -11),
+      status: "PAID", archivedAt: daysAgo(30) },
+  ];
+  const TERM = 12;
+  for (const l of BANK_LOANS) {
+    const perPrincipal = l.principal / TERM;
+    const interest = l.principal * 0.01;
+    const amountDue = perPrincipal + interest;
+    const startDate = addMonths(l.firstDue, -1); // origination; installment 1 is due a month later
+    const openingBalance = (TERM - l.paidBeforeTracking) * perPrincipal;
+    const detail = await prisma.loanDetail.create({
+      data: {
+        userId, name: l.name, institution: l.institution, currency: "PHP", includeInNetWorth: true,
+        originalPrincipal: l.principal, interestRate: 1, interestPeriod: "MONTHLY",
+        interestMethod: "ADD_ON", termMonths: TERM, startDate,
+        status: l.status ?? "ACTIVE", archivedAt: l.archivedAt ?? null,
+      },
     });
+    // New loan: the proceeds landed in BPI Checking. Imported loans: opening balance, no account.
+    const advance = { loanDetailId: detail.id, type: "ADVANCE", amount: openingBalance, date: startDate,
+      assetId: l.paidBeforeTracking === 0 ? A("BPI Checking") : null, note: l.paidBeforeTracking === 0 ? null : "Balance when tracking started" };
+    await prisma.loanPayment.create({ data: advance });
+    loanPayments.push({ ...advance, direction: "BORROWED" });
+    for (let n = l.paidBeforeTracking + 1; n <= TERM; n++) {
+      const due = addMonths(l.firstDue, n - 1);
+      const inst = await prisma.loanInstallment.create({
+        data: { loanId: detail.id, installmentNo: n, dueDate: due, principal: perPrincipal, interest, amountDue },
+      });
+      if (n > l.paidBeforeTracking + l.paidInApp) continue;
+      const paymentGroupId = randomUUID(); // principal + interest of this installment payment
+      const repayment = { loanDetailId: detail.id, installmentId: inst.id, type: "REPAYMENT", amount: perPrincipal,
+        date: due, assetId: A("BPI Checking"), paymentGroupId };
+      await prisma.loanPayment.create({ data: repayment });
+      loanPayments.push({ ...repayment, direction: "BORROWED" });
+      expenses.push({
+        date: due, description: `${l.name} - interest ${n}/${TERM}`,
+        amount: interest, status: "Completed", userId, categoryId: cat("Expense", "Loan Payment"),
+        assetId: A("BPI Checking"), loanInstallmentId: inst.id, paymentGroupId,
+      });
+    }
   }
-  await prisma.loanDetail.update({ where: { id: loanDetail.id }, data: { nextDueDate: nextLoanDue } });
-  await prisma.asset.update({ where: { id: loan.id }, data: { balance: principal - paidPrincipal } });
+
+  // ---- Personal loans (IOUs) -----------------------------------------------
+  // Outstanding = sum(ADVANCE) - sum(REPAYMENT) - sum(WRITE_OFF). BORROWED advances
+  // land in an account and repayments leave it; LENT is the reverse.
+  const createIou = async ({ payments = [], installments = [], ...loan }) => {
+    const row = await prisma.loan.create({ data: { userId, currency: "PHP", ...loan } });
+    const instIds = [];
+    for (const [i, inst] of installments.entries()) {
+      const created = await prisma.loanInstallment.create({
+        data: { personalLoanId: row.id, installmentNo: i + 1, dueDate: inst.dueDate,
+          principal: inst.amount, interest: 0, amountDue: inst.amount },
+      });
+      instIds.push(created.id);
+    }
+    for (const p of payments) {
+      const data = { loanId: row.id, assetId: p.asset ? A(p.asset) : null, type: p.type, amount: p.amount, date: p.date, note: p.note ?? null,
+        installmentId: p.installmentNo ? instIds[p.installmentNo - 1] : null };
+      await prisma.loanPayment.create({ data });
+      loanPayments.push({ ...data, direction: loan.direction });
+    }
+    return row;
+  };
+
+  // 4. IOU with installments: ₱24,000 from Mom over 6 months, first 2 paid.
+  const momFirstDue = addMonths(daysAgo(5), -1); // installment 2 was due 5 days ago
+  await createIou({
+    direction: "BORROWED", counterparty: "Mom", title: "Laptop money",
+    dueDate: addMonths(momFirstDue, 5), notes: "₱4,000 every month, no interest.",
+    installments: Array.from({ length: 6 }, (_, i) => ({ dueDate: addMonths(momFirstDue, i), amount: 4000 })),
+    payments: [
+      { type: "ADVANCE", amount: 24000, date: addMonths(momFirstDue, -1), asset: "BPI Checking" },
+      { type: "REPAYMENT", amount: 4000, date: momFirstDue, asset: "BPI Checking", installmentNo: 1 },
+      { type: "REPAYMENT", amount: 4000, date: addMonths(momFirstDue, 1), asset: "BPI Checking", installmentNo: 2 },
+    ],
+  });
+
+  // 5. IOU with ad-hoc repayments: ₱15,000 from John, ₱8,500 outstanding.
+  await createIou({
+    direction: "BORROWED", counterparty: "John", title: "Car repair",
+    payments: [
+      { type: "ADVANCE", amount: 15000, date: dayOf(4, 8), asset: "BPI Checking" },
+      { type: "REPAYMENT", amount: 3000, date: dayOf(3, 16), asset: "BPI Checking" },
+      { type: "REPAYMENT", amount: 2500, date: dayOf(2, 16), asset: "GCash" },
+      { type: "REPAYMENT", amount: 1000, date: dayOf(1, 16), asset: "GCash", note: "Short this month" },
+    ],
+  });
+
+  // 6. Money lent: ₱8,000 to Mark, ₱6,000 receivable.
+  await createIou({
+    direction: "LENT", counterparty: "Mark", title: "Rent advance",
+    dueDate: dayOf(-2, 30),
+    payments: [
+      { type: "ADVANCE", amount: 8000, date: dayOf(2, 18), asset: "BDO Savings" },
+      { type: "REPAYMENT", amount: 2000, date: dayOf(1, 20), asset: "GCash" },
+    ],
+  });
+
+  // 7. Fully paid IOU: ₱10,000 from Carla, settled.
+  const carlaSettled = dayOf(3, 3);
+  await createIou({
+    direction: "BORROWED", counterparty: "Carla", title: "Emergency vet bill",
+    status: "PAID", closedAt: carlaSettled,
+    payments: [
+      { type: "ADVANCE", amount: 10000, date: dayOf(5, 3), asset: "Cash Wallet" },
+      { type: "REPAYMENT", amount: 5000, date: dayOf(4, 3), asset: "BPI Checking" },
+      { type: "REPAYMENT", amount: 5000, date: carlaSettled, asset: "BPI Checking", note: "Paid in full" },
+    ],
+  });
+
+  // 8. Money lent in installments: ₱6,000 to Ana over 3 months, first one repaid.
+  const anaFirstDue = addMonths(daysAgo(-6), -1); // #1 was due ~3 weeks ago, #2 is due in 6 days
+  await createIou({
+    direction: "LENT", counterparty: "Ana", title: "Tuition help",
+    dueDate: addMonths(anaFirstDue, 2), notes: "₱2,000 every month.",
+    installments: Array.from({ length: 3 }, (_, i) => ({ dueDate: addMonths(anaFirstDue, i), amount: 2000 })),
+    payments: [
+      { type: "ADVANCE", amount: 6000, date: addMonths(anaFirstDue, -1), asset: "BDO Savings" },
+      { type: "REPAYMENT", amount: 2000, date: anaFirstDue, asset: "GCash", installmentNo: 1 },
+    ],
+  });
+
+  // 9. Forgiven IOU: lent ₱3,000 to Ben, got ₱1,000 back, forgave the rest.
+  //    Archived, since it is settled. WRITE_OFF has no account.
+  const benForgiven = dayOf(2, 5);
+  await createIou({
+    direction: "LENT", counterparty: "Ben", title: "Gadget loan",
+    status: "WRITTEN_OFF", closedAt: benForgiven, archivedAt: dayOf(1, 1), notes: "Forgave the rest.",
+    payments: [
+      { type: "ADVANCE", amount: 3000, date: dayOf(5, 10), asset: "BDO Savings" },
+      { type: "REPAYMENT", amount: 1000, date: dayOf(4, 10), asset: "GCash" },
+      { type: "WRITE_OFF", amount: 2000, date: benForgiven, note: "Forgave the rest" },
+    ],
+  });
 
   // ---- Credit card statements + payments -----------------------------------
   // Statement cycle closes on the 25th; due on the 15th of the following month.
@@ -583,7 +717,7 @@ const main = async () => {
       { userId, type: "Reminder", title: "Rent due in 19 days", message: "Apartment rent of ₱12,000.00 is scheduled for the 1st.", recurringId: templates.rent.id, createdAt: hoursAgo(6) },
       { userId, type: "Warning", title: "Dining budget almost used", message: "You've used over 80% of your monthly Dining budget.", createdAt: hoursAgo(20) },
       { userId, type: "Success", title: "Salary logged", message: "Salary - 15th of ₱27,500.00 was added to BPI Checking.", isRead: true, readAt: hoursAgo(70), createdAt: hoursAgo(80) },
-      { userId, type: "Info", title: "Loan installment paid", message: "Personal loan installment 4/12 was recorded.", isRead: true, readAt: hoursAgo(200), createdAt: hoursAgo(210) },
+      { userId, type: "Info", title: "Loan installment paid", message: "Metrobank Salary Loan installment 11/12 was recorded. 1 payment remaining.", isRead: true, readAt: hoursAgo(200), createdAt: hoursAgo(210) },
       { userId, type: "General", title: "Welcome to Trackwise", message: "Track expenses, budgets and accounts all in one place.", isRead: true, readAt: hoursAgo(500), createdAt: hoursAgo(520) },
     ],
   });
@@ -593,7 +727,13 @@ const main = async () => {
   console.log("\nCounts:");
   console.log(`  categories ${CATEGORIES.length} | accounts ${ACCOUNTS.length} | expenses ${expenses.length} | incomes ${incomes.length} | transfers ${transfers.length}`);
   console.log(`  recurring ${RECURRING.length + 1} | budgets ${budgets.length} | goals 3 | notifications 6`);
-  console.log("\nComputed account balances (same formula as the API):");
+  console.log(`  bank loans ${BANK_LOANS.length} | IOUs 6 | loan payments ${loanPayments.length}`);
+  // The API's getAssetBalance doesn't count IOU payments yet; the last column does.
+  const iouFlow = (assetId) => loanPayments.filter((p) => p.assetId === assetId).reduce((s, p) => {
+    const inflow = (p.direction === "BORROWED") === (p.type === "ADVANCE");
+    return s + (inflow ? p.amount : -p.amount);
+  }, 0);
+  console.log("\nComputed account balances (same formula as the API | incl. IOU payments):");
   const final = await prisma.asset.findMany({ where: { userId } });
   for (const a of final) {
     const inc = sum(incomes, (r) => r.assetId === a.id);
@@ -603,7 +743,9 @@ const main = async () => {
     const bal = a.category === "CREDIT"
       ? Number(a.balance) + exp - inc + out - inn
       : Number(a.balance) + inc - exp - out + inn;
-    console.log(`  ${a.name.padEnd(24)} ${fmt(bal).padStart(14)}${bal < 0 && a.category !== "CREDIT" ? "   <-- negative!" : ""}`);
+    const withIou = bal + iouFlow(a.id);
+    const negative = a.category !== "CREDIT" && (bal < 0 || withIou < 0);
+    console.log(`  ${a.name.padEnd(24)} ${fmt(bal).padStart(14)} ${fmt(withIou).padStart(14)}${negative ? "   <-- negative!" : ""}`);
   }
   console.log(`\nDone. Log in as ${EMAIL} / ${PASSWORD}`);
 };

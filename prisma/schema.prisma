@@ -51,17 +51,24 @@ enum AssetCategory {
   CASH
   BANK
   CREDIT
-  LOAN
   INVESTMENT
 }
 
-enum LoanInstallmentStatus {
-  PENDING
-  PARTIAL
+enum LoanDirection {
+  BORROWED // money you owe a person
+  LENT // money a person owes you
+}
+
+enum LoanStatus {
+  ACTIVE
   PAID
-  OVERDUE
-  CANCELLED
-  SKIPPED
+  WRITTEN_OFF
+}
+
+enum LoanPaymentType {
+  ADVANCE // the original money handed over, or more added later
+  REPAYMENT // principal paid back
+  WRITE_OFF // remainder forgiven; no money moves, so assetId is null
 }
 
 // NOTE: Prisma cannot enforce which AssetSubtype values are valid for a given
@@ -69,7 +76,6 @@ enum LoanInstallmentStatus {
 // mapping in application-layer validation (e.g. a zod schema keyed by category):
 //   BANK       -> SAVINGS | CHECKING | E_WALLET
 //   CREDIT     -> CREDIT_CARD | LINE_OF_CREDIT
-//   LOAN       -> PERSONAL | HOME | AUTO
 //   INVESTMENT -> STOCK | ETF | CRYPTO | MUTUAL_FUND | BOND
 //   CASH       -> null (no subtype)
 enum AssetSubtype {
@@ -81,11 +87,6 @@ enum AssetSubtype {
   // CREDIT
   CREDIT_CARD
   LINE_OF_CREDIT
-
-  // LOAN
-  PERSONAL
-  HOME
-  AUTO
 
   // INVESTMENT
   STOCK
@@ -146,6 +147,8 @@ model User {
   notifications     Notification[]
   resetTokens       ResetToken[]
   savingsGoals      SavingsGoal[]
+  loans             Loan[]
+  loanDetails       LoanDetail[]
 }
 
 model Asset {
@@ -158,11 +161,12 @@ model Asset {
 
   currency String @default("PHP")
 
-  // Meaning of `balance` is category-dependent — document it so net-worth /
+  // `balance` is the OPENING balance: the current balance is balance + activity
+  // from expenses, incomes, transfers and loan payments (see getAssetBalance).
+  // Its meaning is category-dependent — document it so net-worth /
   // aggregation code doesn't have to guess:
   //   CASH / BANK        -> current available balance
   //   CREDIT             -> current amount owed (positive = liability)
-  //   LOAN               -> remaining principal owed (positive = liability)
   //   INVESTMENT         -> current market value, i.e. a denormalized cache of
   //                         (InvestmentPosition.quantity * InvestmentPosition.lastPrice),
   //                         kept in sync by app logic whenever lastPrice/quantity change
@@ -188,6 +192,7 @@ model Asset {
   expenses     Expense[]
   incomes      Income[]
   savingsGoals SavingsGoal[]
+  loanPayments LoanPayment[] // sign comes from the parent loan's direction: see getAssetBalance
 
   sentTransfers     Transfer[] @relation("FromAsset")
   receivedTransfers Transfer[] @relation("ToAsset")
@@ -195,7 +200,7 @@ model Asset {
   recurringTransactionFrom RecurringTransaction[] @relation("RecurringTransferFrom")
   recurringTransactionTo   RecurringTransaction[] @relation("RecurringTransferTo")
 
-  loanDetail         LoanDetail?
+  // loanDetail         LoanDetail?
   investmentPosition InvestmentPosition?
   creditDetail       CreditDetail?
 
@@ -237,66 +242,139 @@ model SavingsGoal {
   @@index([userId])
 }
 
+// A bank/lender loan. Standalone: it has no Asset. Outstanding principal is derived
+// from LoanPayment rows (ADVANCE - REPAYMENT - WRITE_OFF), never stored.
 model LoanDetail {
   id Int @id @default(autoincrement())
 
-  assetId Int   @unique
-  asset   Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
-
   originalPrincipal Decimal @db.Decimal(20, 2)
 
+  userId            Int
+  user              User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name              String
+  institution       String?
+  currency          String          @default("PHP")
+  status            LoanStatus      @default(ACTIVE)
+  archivedAt        DateTime?
+  includeInNetWorth Boolean         @default(true)
+  icon              String?
   // interestRate is always expressed per `interestPeriod` (e.g. 6.2500 + MONTHLY = 6.25%/month).
   // For ADD_ON loans, interest is computed once on originalPrincipal over the full term,
   // not recomputed against a shrinking balance each period — do not reuse REDUCING_BALANCE
   // amortization logic for ADD_ON schedules.
-  interestRate   Decimal        @db.Decimal(6, 4) // e.g. 5.2500 = 5.25%
-  interestPeriod InterestPeriod
-  interestMethod InterestMethod
+  interestRate      Decimal?        @db.Decimal(6, 4) // e.g. 5.2500 = 5.25%
+  interestPeriod    InterestPeriod?
+  interestMethod    InterestMethod?
 
-  termMonths     Int
-  minimumPayment Decimal @db.Decimal(20, 2)
+  termMonths Int?
+  // minimumPayment Decimal? @db.Decimal(20, 2)
 
-  startDate   DateTime // loan origination date — required to compute amortization schedule / maturity
-  nextDueDate DateTime? // cached copy of the earliest unpaid installment's dueDate — keep in sync
-  // whenever LoanInstallment rows change, or better, derive it at query time
-  // from installments to avoid two sources of truth drifting apart
+  startDate DateTime // loan origination date — required to compute amortization schedule / maturity
+  // next due date is derived from the earliest installment that still has something owed, never stored
 
-  installments LoanInstallment[]
+  installments       LoanInstallment[]
+  loanDetailPayments LoanPayment[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([userId, status])
 }
 
 model LoanInstallment {
   id Int @id @default(autoincrement())
 
-  loanId Int
-  loan   LoanDetail @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  loanId Int?
+  loan   LoanDetail? @relation(fields: [loanId], references: [id], onDelete: Cascade)
+
+  personalLoanId Int?
+  personalLoan   Loan? @relation(fields: [personalLoanId], references: [id], onDelete: Cascade)
 
   installmentNo Int
+  dueDate       DateTime
 
-  dueDate DateTime
-
+  // The plan. Set when the schedule is created; do not edit afterwards.
   principal Decimal @db.Decimal(20, 2)
   interest  Decimal @db.Decimal(20, 2)
+  amountDue Decimal @db.Decimal(20, 2) // principal + interest
 
-  amountDue      Decimal @db.Decimal(20, 2) // original scheduled amount — don't edit after the fact
-  amountPaid     Decimal @default(0) @db.Decimal(20, 2)
-  lateFeeCharged Decimal @default(0) @db.Decimal(20, 2) // filled in at payment confirmation from the actual statement, not computed
+  // Actual fee from the bank statement, entered once and only when the bank charges one.
+  lateFeeCharged Decimal @default(0) @db.Decimal(20, 2)
 
-  status LoanInstallmentStatus @default(PENDING)
+  // Decisions that payments cannot tell you. Status, amount paid, paid date and next due
+  // are all derived from `payments` and these two fields, never stored.
+  skippedAt DateTime? // bank agreed to defer it; the amount moves to a replacement installment
+  waivedAt  DateTime? // bank forgave it; nothing moves
 
-  expenseId Int?     @unique // one-to-one: at most one expense records the payment of this installment
-  expense   Expense? @relation(fields: [expenseId], references: [id], onDelete: SetNull)
+  note String?
 
-  paidAt DateTime?
+  // Expenses that pay toward this installment. One expense belongs to one installment;
+  // an installment can have many payments (partial payments).
+  payments     Expense[]
+  loanPayments LoanPayment[] // personal-loan repayments, alongside expenses[] for bank loans
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@unique([loanId, installmentNo]) // prevents duplicate installment numbers on the same loan
-  @@index([loanId])
-  @@index([dueDate])
+  @@unique([personalLoanId, installmentNo])
+  @@index([loanId, dueDate])
+  @@index([personalLoanId, dueDate])
+}
+
+// Money between you and a person: open-ended, one due date, or installments.
+// Outstanding = sum(ADVANCE) - sum(REPAYMENT) - sum(WRITE_OFF), never stored.
+model Loan {
+  id                Int               @id @default(autoincrement())
+  userId            Int
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  direction         LoanDirection
+  counterparty      String // "Mark", "Mom"
+  title             String? // "Concert tickets"
+  currency          String // taken from the first account used
+  dueDate           DateTime?
+  status            LoanStatus        @default(ACTIVE)
+  closedAt          DateTime?
+  archivedAt        DateTime? // hidden from lists; only settled loans can be archived
+  includeInNetWorth Boolean           @default(true)
+  notes             String?
+  payments          LoanPayment[]
+  installments      LoanInstallment[]
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([userId, status])
+}
+
+// One principal movement. Exactly one parent: loanId (IOU) or loanDetailId (bank loan).
+// Prisma cannot express that rule, so it is a CHECK in the migration:
+//   CHECK (("loanId" IS NULL) <> ("loanDetailId" IS NULL))
+// Interest and fees are Expense rows, never LoanPayment.
+model LoanPayment {
+  id            Int              @id @default(autoincrement())
+  loanId        Int?
+  loan          Loan?            @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  loanDetailId  Int?
+  loanDetail    LoanDetail?      @relation(fields: [loanDetailId], references: [id], onDelete: Cascade)
+  installmentId Int?
+  installment   LoanInstallment? @relation(fields: [installmentId], references: [id], onDelete: SetNull)
+  assetId       Int?
+  asset         Asset?           @relation(fields: [assetId], references: [id])
+  type          LoanPaymentType
+  amount        Decimal          @db.Decimal(20, 2) // always positive
+  date          DateTime
+  note          String?
+
+  // One id per payment the user enters. The principal row here and any interest / late-fee
+  // Expense rows from the same payment share it, so they are edited, undone or deleted as one.
+  // Not a foreign key: the service creates the group inside a single transaction.
+  paymentGroupId String?
+
+  @@index([assetId, type])
+  @@index([loanId, date])
+  @@index([loanDetailId, date])
+  @@index([installmentId])
+  @@index([paymentGroupId])
 }
 
 model CreditDetail {
@@ -385,7 +463,7 @@ model CreditStatement {
   otherFees       Decimal               @default(0) @db.Decimal(20, 2) // annual fee, FX fee, etc. — filled in at confirmation from the real statement
   status          CreditStatementStatus @default(PENDING)
 
-  // 1:many, unlike LoanInstallment <-> Expense — a statement can be paid off
+  // 1:many, same as LoanInstallment.payments — a statement can be paid off
   // across several partial payments.
   payments     Transfer[]
   // Cashback / statement credits the bank applied toward this bill. Counted
@@ -424,18 +502,20 @@ model Expense {
   id          Int      @id @default(autoincrement())
   date        DateTime
   description String
-  amount      Decimal
+  amount      Decimal  @db.Decimal(20, 2)
   image       String?
   status      Status?
   isActive    Boolean  @default(true)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  userId           Int
-  categoryId       Int
-  assetId          Int?
-  recurringId      Int?
-  recurringDueDate DateTime?
+  userId            Int
+  categoryId        Int
+  assetId           Int?
+  recurringId       Int?
+  recurringDueDate  DateTime?
+  loanInstallmentId Int? // set when this expense pays a bank-loan installment
+  paymentGroupId    String? // shared with the LoanPayment rows from the same loan payment; edit such expenses through Loans only
 
   // A credit card purchase the bank hasn't posted yet. It still counts against
   // the card's balance and available credit, but stays off statements until
@@ -444,7 +524,7 @@ model Expense {
   isPending  Boolean   @default(false)
   postedDate DateTime?
 
-  loanInstallment       LoanInstallment? // back-relation only — FK lives on LoanInstallment.expenseId
+  loanInstallment       LoanInstallment?       @relation(fields: [loanInstallmentId], references: [id], onDelete: SetNull)
   creditInstallmentPlan CreditInstallmentPlan? // back-relation only — FK lives on CreditInstallmentPlan.expenseId
   user                  User                   @relation(fields: [userId], references: [id])
   category              Categories             @relation(fields: [categoryId], references: [id])
@@ -454,13 +534,17 @@ model Expense {
   @@index([userId])
   @@index([recurringId])
   @@index([assetId, isPending])
+  @@index([assetId])
+  @@index([userId, date])
+  @@index([loanInstallmentId])
+  @@index([paymentGroupId])
 }
 
 model Income {
   id               Int       @id @default(autoincrement())
   date             DateTime  @default(now())
   description      String?
-  amount           Decimal
+  amount           Decimal   @db.Decimal(20, 2)
   image            String?
   status           Status?   @default(Pending)
   isActive         Boolean   @default(true)
@@ -483,13 +567,15 @@ model Income {
   @@index([userId])
   @@index([recurringId])
   @@index([creditStatementId])
+  @@index([userId, date])
+  @@index([assetId])
 }
 
 model Transfer {
   id               Int       @id @default(autoincrement())
   date             DateTime  @default(now())
   description      String?
-  amount           Decimal
+  amount           Decimal   @db.Decimal(20, 2)
   image            String?
   status           Status    @default(Pending)
   isActive         Boolean   @default(true)
@@ -516,13 +602,17 @@ model Transfer {
   @@index([userId])
   @@index([goalId])
   @@index([recurringId])
+  @@index([fromAssetId])
+  @@index([toAssetId])
+  @@index([creditStatementId])
+  @@index([userId, date])
 }
 
 model RecurringTransaction {
   id              Int                @id @default(autoincrement())
   type            Type
   description     String
-  amount          Decimal
+  amount          Decimal            @db.Decimal(20, 2)
   interval        Int
   unit            String // day | week | month | year
   daysOfMonth     Int[]              @default([]) // 1-31; empty = repeats by interval + unit

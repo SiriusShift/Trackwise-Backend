@@ -1,7 +1,7 @@
 import Joi from "joi";
 import { currency } from "./common.js";
 
-const assetTypes = ["CASH", "BANK", "CREDIT", "LOAN", "INVESTMENT"];
+const assetTypes = ["CASH", "BANK", "CREDIT", "INVESTMENT"];
 
 const assetSubtypes = [
   "SAVINGS",
@@ -9,9 +9,6 @@ const assetSubtypes = [
   "E_WALLET",
   "CREDIT_CARD",
   "LINE_OF_CREDIT",
-  "PERSONAL",
-  "HOME",
-  "AUTO",
   "STOCK",
   "ETF",
   "CRYPTO",

@@ -550,18 +550,6 @@ export const getAssetBalance = async (
       color: true,
       includeInNetWorth: true,
 
-      loanDetail: {
-        select: {
-          originalPrincipal: true,
-          interestRate: true,
-          interestPeriod: true,
-          interestMethod: true,
-          termMonths: true,
-          minimumPayment: true,
-          nextDueDate: true,
-        },
-      },
-
       creditDetail: {
         select: {
           id: true,
