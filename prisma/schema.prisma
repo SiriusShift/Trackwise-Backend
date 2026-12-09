@@ -99,6 +99,8 @@ enum AssetSubtype {
 enum InterestMethod {
   ADD_ON
   REDUCING_BALANCE
+  FLAT_FEE
+  NONE
 }
 
 enum InterestPeriod {
