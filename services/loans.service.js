@@ -242,7 +242,8 @@ export const getLoans = async (userId, { status = "ACTIVE" } = {}) => {
             id: data.id,
             type,
             direction,
-            name: data.name ?? data.title ?? data.counterparty,
+            name: data.name ?? data.title,
+            counterparty: data.counterparty,
             currency: data.currency,
             outstanding: round2(summary.outstanding),
             principal: round2(summary.principal),
@@ -264,3 +265,7 @@ export const getLoans = async (userId, { status = "ACTIVE" } = {}) => {
         },
     };
 };
+
+export const postLoan = async (userId, data) => {
+
+}

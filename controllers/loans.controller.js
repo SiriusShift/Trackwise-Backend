@@ -11,3 +11,13 @@ export const getLoans = asyncHandler(async (req, res) => {
         ...data,
     });
 });
+
+export const postLoan = asyncHandler(async (req, res) => {
+    const data = await loanService.postLoan(req.user.id, req.body);
+
+    res.status(200).json({
+        success: true,
+        message: "Loan successfully created",
+        ...data,
+    });
+});
