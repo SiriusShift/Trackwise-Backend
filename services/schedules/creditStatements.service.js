@@ -845,7 +845,7 @@ export const rebillCardIncome = async (userId, assetId, date) => {
 };
 
 // Created on first use so users don't have to set it up.
-const resolveFeeCategory = async (tx, userId) => {
+export const resolveFeeCategory = async (tx, userId) => {
   const existing = await tx.categories.findFirst({
     where: {
       isActive: true,
