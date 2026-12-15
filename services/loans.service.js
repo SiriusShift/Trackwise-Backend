@@ -1,10 +1,8 @@
 import moment from "moment-timezone"; // must be moment-timezone — plain "moment" has no .tz()
 import { prisma } from "../config/prisma.js";
-import { getUserTimezone } from "../utils/userTimezone.js";
-import { randomUUID } from "node:crypto";
-import { validateCategory } from "./categories.service.js";
-import { resolveFeeCategory } from "./schedules/creditStatements.service.js";
 import { AppError } from "../utils/AppError.js";
+import { getUserTimezone } from "../utils/userTimezone.js";
+import { resolveFeeCategory } from "./schedules/creditStatements.service.js";
 
 // Bank-style loans: a LoanDetail with amortization details and installments.
 const loanDetailSelect = {
@@ -130,6 +128,8 @@ const bucketInstallments = (insts, paidOf, ctx) =>
   );
 
 const summarizePersonal = (loan, ctx) => {
+  const insts = loan.installments; // already ordered by installmentNo in loanDetailSelect
+
   const principal = sumByType(loan.payments, "ADVANCE"); // all money handed over
   const repaid = sumByType(loan.payments, "REPAYMENT");
   const writtenOff = sumByType(loan.payments, "WRITE_OFF");
@@ -149,6 +149,9 @@ const summarizePersonal = (loan, ctx) => {
     ? bucketInstallments(loan.installments, paidOf, ctx)
     : bucket(loan.dueDate, outstanding, ctx);
 
+  const nextUnpaid = insts.find((i) => Number(i.amountDue) - paidOf(i) > 0.005);
+  const dueDate = nextUnpaid?.dueDate ?? null; // null = fully paid
+
   return {
     principal,
     interest,
@@ -158,6 +161,7 @@ const summarizePersonal = (loan, ctx) => {
     unscheduled: hasSchedule ? Math.max(outstanding - scheduledUnpaid, 0) : 0,
     overdue,
     due,
+    dueDate: loan.dueDate ?? dueDate
   };
 };
 
@@ -186,6 +190,9 @@ const summarizeBank = (loan, ctx) => {
     0,
   );
 
+  const paidOf = (i) =>
+    sum(i.payments, (p) => p.amount) + sum(i.loanPayments, (p) => p.amount);
+
   const { overdue, due } = bucketInstallments(
     insts,
     (i) =>
@@ -193,6 +200,8 @@ const summarizeBank = (loan, ctx) => {
     ctx,
   );
 
+  const nextUnpaid = insts.find((i) => Number(i.amountDue) - paidOf(i) > 0.005);
+  const dueDate = nextUnpaid?.dueDate ?? null; // null = fully paid
   return {
     principal,
     interest: totalPayable - principal,
@@ -203,10 +212,11 @@ const summarizeBank = (loan, ctx) => {
     remainingPrincipal: Math.max(advanced - repaid - writtenOff, 0), // for net worth
     overdue,
     due,
+    dueDate
   };
 };
 
-const createInstallment = () => {};
+const createInstallment = () => { };
 
 export const getLoans = async (userId, { status = "ACTIVE" } = {}) => {
   const timezone = await getUserTimezone(userId);
@@ -289,6 +299,7 @@ export const getLoans = async (userId, { status = "ACTIVE" } = {}) => {
       remainingPrincipal: round2(summary.remainingPrincipal),
       totalPayable: round2(summary.totalPayable),
       totalInterest: round2(summary.interest),
+      dueDate: summary.dueDate
       // due: round2(summary.due),
       // overdue: round2(summary.overdue),
     };
@@ -325,7 +336,7 @@ const buildSchedule = ({ amount, months, method, rate, fee }) => {
     // Monthly rate on the original principal, every month (not on the balance).
     const interest = round2(amount * (rate / 100));
     return principals.map((principal) => ({ principal, interest }));
-  } 
+  }
 
   if (method === "REDUCING_BALANCE") {
     // Standard amortization: equal payments, interest on the remaining balance.
@@ -433,11 +444,57 @@ const createBankLoan = async (userId, data) => {
 };
 
 const createPersonalLoan = async (userId, data) => {
-  const amount = data.amount;
-  const months = data.paymentTerm;
-}
+  const amount = Number(data.amount);
+  const accountId = Number(data.account?.id);
+  const method = data.method;
+
+  if (!(amount > 0)) throw new AppError("Amount must be greater than 0", 400);
+  if (!accountId) throw new AppError("Account is required", 400);
+  if (method === "ONCE" && !moment(data.dueDate).isValid())
+    throw new AppError("Due date is required", 400);
+
+  let installments = [];
+  if (method === "SPLIT") {
+    const months = Number(data.paymentTerm);
+    const firstPayment = moment(data.firstPayment);
+    const every = Number(data.every) || 1;
+    const unit = data.frequency || "month";
+
+    if (!Number.isInteger(months) || months < 2)
+      throw new AppError("Number of payments must be at least 2", 400);
+    if (!firstPayment.isValid())
+      throw new AppError("First payment date is required", 400);
+
+    installments = splitEvenly(amount, months).map((principal, i) => ({
+      installmentNo: i + 1,
+      dueDate: firstPayment.clone().add(i * every, unit).toDate(),
+      principal,
+      interest: 0,
+      amountDue: principal,
+    }));
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const loan = await tx.loan.create({
+      data: {
+        userId,
+        direction: data.direction,
+        title: data.purpose,
+        counterparty: data.counterparty,
+        currency: data.account.currency,
+        dueDate: method === "ONCE" ? data.dueDate : null,
+        payments: {
+          create: { type: "ADVANCE", amount, assetId: accountId, date: data.date },
+        },
+        ...(installments.length && { installments: { create: installments } }),
+      },
+    });
+
+    return tx.loan.findUnique({ where: { id: loan.id }, select: loanSelect });
+  });
+};
 
 export const postLoan = async (userId, data) => {
   if (data.type === "BANK") return createBankLoan(userId, data);
-  throw new AppError(`Unsupported loan type: ${data.type}`, 400);
+  else return createPersonalLoan(userId, data)
 };
